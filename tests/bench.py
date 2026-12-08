@@ -197,7 +197,9 @@ def git_state():
         return subprocess.run(["git", *a], cwd=REPO, capture_output=True,
                               text=True).stdout.strip()
     return {"commit": git("rev-parse", "--short", "HEAD"),
-            "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+            # Baselines are rewritten by `record` itself, so they do not count.
+            "dirty": bool(git("status", "--porcelain", "--untracked-files=no",
+                              "--", ".", ":!tests/baseline"))}
 
 
 def ensure_data(preset):
