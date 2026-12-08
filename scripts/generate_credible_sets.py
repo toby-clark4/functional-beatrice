@@ -252,6 +252,95 @@ def delete(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_Set):
         return
 
 def add(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_set):
+    """Score st_Set and every st_Set + {j}, j in search_set, into `memo`.
+
+    Same contract as `add_loop` (the original, kept as the reference): writes
+    exactly the keys it would, in the same order, and never overwrites a key
+    already present. Instead of one `abf` call per candidate - |search_set|
+    sequential sets of ~15 tiny kernels plus a host sync each, which made this
+    ~85% of credible-set time and slower on GPU than CPU - every candidate is
+    scored at once with a rank-1 Schur complement on the current set A.
+
+    With w = n_sub * sigma_sq, M_A = I + w R_AA (symmetric), a = w z,
+    b = R S (what abf calls VS, so the quadratic form is the same quantity),
+    u_j = w R_Aj, c_j = 1 + w R_jj and G = M_A^-1 [u_j]:
+
+        s_j            = c_j - u_j' G_j                       (Schur complement)
+        logdet M_A+j   = logdet M_A + log s_j
+        a' M^-1 b      = a_A' M_A^-1 b_A
+                         + (a_j - u_j' M_A^-1 a_A)(b_j - u_j' M_A^-1 b_A) / s_j
+        log prior      = sum log(1 - p0) + sum_{i in A+j} logit(p0_i)
+
+    O(|A|^2 p) in a handful of batched ops. Computed in float64: the old path
+    ran in float32, and I + w R_AA with w ~ 4,500 is badly conditioned for
+    near-collinear pairs, so float64 is closer to the exact value, not just
+    different from the old one.
+    """
+    K = sorted(int(i) for i in st_Set)
+    cand = [int(i) for i in search_set]
+    dev = ld.device
+    f64 = torch.float64
+    w = float(n_sub) * float(sigma_sq)
+    cap = math.log(10 ** 15)
+
+    p0d = p0.reshape(-1).to(f64)
+    log1m = torch.log1p(-p0d)
+    logit = torch.log(p0d) - log1m
+    base = float(log1m.sum()) - float(mean_memo)
+
+    zz = z.reshape(-1).to(f64)
+    a = w * zz                                       # z^T U, all variants
+    b = (ld @ S).reshape(-1).to(f64)                 # V S, all variants
+    c = 1.0 + w * torch.diagonal(ld).to(f64)
+
+    k = len(K)
+    if k:
+        A = torch.tensor(K, device=dev)
+        M_A = torch.eye(k, dtype=f64, device=dev) + w * ld[A][:, A].to(f64)
+        L = torch.linalg.cholesky(M_A)
+        logdet_A = 2.0 * float(torch.log(torch.diagonal(L)).sum())
+        alpha = torch.cholesky_solve(a[A].unsqueeze(1), L)        # M_A^-1 a_A
+        beta = torch.cholesky_solve(b[A].unsqueeze(1), L)         # M_A^-1 b_A
+        q_A = float((a[A].unsqueeze(1) * beta).sum())
+        prior_A = float(logit[A].sum())
+        ex_A = -0.5 * logdet_A + 0.5 * q_A + base + prior_A
+    else:
+        logdet_A, q_A, prior_A = 0.0, 0.0, 0.0
+
+    # The current set first, exactly as add_loop's leading abf call. abf
+    # returns without storing for an empty set, so neither do we.
+    key_A = tuple(K)
+    if k and key_A not in memo:
+        memo[key_A] = min(math.exp(min(ex_A, cap)), 10 ** 15)
+
+    in_A = set(K)
+    new = [j for j in cand if j not in in_A]
+    if not new:
+        return
+    J = torch.tensor(new, device=dev)
+    if k:
+        U = w * ld[A][:, J].to(f64)                                # (k, n)
+        G = torch.cholesky_solve(U, L)                             # M_A^-1 U
+        s = c[J] - (U * G).sum(0)
+        r_a = a[J] - (U * alpha).sum(0)
+        r_b = b[J] - (U * beta).sum(0)
+    else:
+        s, r_a, r_b = c[J], a[J], b[J]
+    ex = (-0.5 * (logdet_A + torch.log(s)) + 0.5 * (q_A + r_a * r_b / s)
+          + base + prior_A + logit[J])
+    vals = torch.clamp(torch.exp(torch.clamp(ex, max=cap)), max=10 ** 15).tolist()
+
+    # Keys in add_loop's order; a key already present (from training or an
+    # earlier sweep) keeps its value, as abf's memo check guarantees.
+    for j, v in zip(new, vals):
+        key = tuple(sorted(K + [j]))
+        if key not in memo:
+            memo[key] = v
+
+
+def add_loop(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_set):
+        """The original one-abf-call-per-candidate `add`. Reference for `add`;
+        tests/test_credible_add.py checks the two agree."""
 
         abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set, S)
 
