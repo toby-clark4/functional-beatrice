@@ -123,6 +123,14 @@ region's own target directory.
 `--prior_head` chooses the shared head: `lassonet`, or `linear` for a prior
 linear in the annotations.
 
+`--ld_cache DIR` (or `$FB_LD_CACHE`) caches each LD block's regularised
+matrix in `DIR`, keyed by the block's contents. Real reference LD is never
+quite positive definite, so every block otherwise needs an O(p³)
+eigendecomposition at the start of every run; with the cache, only the first
+run against a reference panel pays it. Results are bit-identical with or
+without the cache. Budget one float32 matrix per distinct block, the size of
+the LD block saved as `.npy`.
+
 ---
 
 ## Relationship to fine-mapping-benchmark

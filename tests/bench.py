@@ -24,8 +24,10 @@ configuration, which `check` then replays exactly:
         --posterior_completion 1e-3
 
 Stages (seconds; CUDA is synchronised at every boundary):
-    load     reading z/LD/annot + regularize_ld, summed over regions (part of setup)
-    setup    run_joint entry -> first training step: load, solve, model build
+    load     reading z/LD/annot + regularize_ld, summed over regions (part of setup);
+             run and check cache the regularised LD (--ld_cache, default on;
+             off for record), so after the first run this is mostly reading
+    setup    run_joint entry -> first training step: load, model build
     train    the joint training loop
     credsets generate_credible_sets.main, summed over regions
     post     everything after training that is not credsets (memo, saving)
@@ -228,8 +230,12 @@ def rewrite_manifest(data, run_dir):
     return path
 
 
-def run_seeds(cfg, root):
-    """Run every seed of `cfg` into root/seed<k>/; return their timings."""
+def run_seeds(cfg, root, ld_cache=None):
+    """Run every seed of `cfg` into root/seed<k>/; return their timings.
+
+    `ld_cache` (a directory, or None) is passed as --ld_cache but kept out of
+    `cfg`: a cache hit is bit-identical, so it changes timings, never results,
+    and a baseline recorded without it still gates a run with it."""
     data = ensure_data(cfg["preset"])
     timings = []
     for seed in cfg["seeds"]:
@@ -240,7 +246,10 @@ def run_seeds(cfg, root):
         flags = [f"--max_iter={cfg['max_iter']}",
                  f"--save_prior_weights={os.path.join(run_dir, 'prior_head.pt')}",
                  *cfg["flags"]]
+        if ld_cache:
+            flags.append(f"--ld_cache={ld_cache}")
         env = dict(os.environ, BEATRICE_DEVICE=cfg["device"])
+        env.pop("FB_LD_CACHE", None)        # only the explicit choice above counts
         log = os.path.join(run_dir, "log.txt")
         print(f"[bench] {cfg['name']} seed {seed} on {cfg['device']} ... ", end="", flush=True)
         t = time.perf_counter()
@@ -251,6 +260,7 @@ def run_seeds(cfg, root):
         if rc:
             sys.exit(f"failed (exit {rc}); see {log}")
         timing = json.load(open(os.path.join(run_dir, "timing.json")))
+        timing["ld_cache"] = ld_cache
         timings.append(timing)
         print(f"{timing['stages']['total']:.1f}s (wall {time.perf_counter() - t:.1f}s)")
     return timings
@@ -404,6 +414,10 @@ def gate_dist(cfg, new_root, gold_root, args):
 # =============================================================================
 # Commands
 # =============================================================================
+def cache_dir(args):
+    return os.path.join(RUNS, "ld_cache") if args.ld_cache == "on" else None
+
+
 def build_cfg(args):
     return {"name": args.name or args.preset, "preset": args.preset,
             "seeds": [int(s) for s in args.seeds.split(",")],
@@ -413,7 +427,7 @@ def build_cfg(args):
 def cmd_run(args):
     cfg = build_cfg(args)
     root = os.path.join(RUNS, cfg["name"])
-    print_timings(summarise(run_seeds(cfg, root)))
+    print_timings(summarise(run_seeds(cfg, root, cache_dir(args))))
     print(f"\n  outputs in {root}")
 
 
@@ -424,7 +438,7 @@ def cmd_record(args):
         sys.exit(f"{gold} exists; pass --force to re-record it")
     tmp = gold + ".tmp"
     shutil.rmtree(tmp, ignore_errors=True)
-    timings = run_seeds(cfg, tmp)
+    timings = run_seeds(cfg, tmp, cache_dir(args))
     # Keep what the gates read; drop the pickled memos and PDFs.
     for seed in cfg["seeds"]:
         sd = os.path.join(tmp, f"seed{seed}")
@@ -463,8 +477,11 @@ def cmd_check(args):
               "timings are not comparable, and the strict gate may see device noise")
         cfg["device"] = args.device
     root = os.path.join(RUNS, name)
-    timings = run_seeds(cfg, root)
+    timings = run_seeds(cfg, root, cache_dir(args))
     print_timings(summarise(timings), base["summary"])
+    if cache_dir(args) and not any(t.get("ld_cache") for t in base["timings"]):
+        print("  (LD regularisation cached in this run, not in the baseline: "
+              "`load` compares cached against computed)")
     print(f"  baseline: {base['git']['commit']}"
           + ("+dirty" if base["git"]["dirty"] else "") + f", recorded {base['recorded']}; "
           f"this run: {git_state()['commit']}" + ("+dirty" if git_state()["dirty"] else ""))
@@ -493,6 +510,11 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("--preset", choices=DATA_DIRS, default="small")
         p.add_argument("--name", help="baseline name (default: the preset)")
+        p.add_argument("--ld_cache", choices=("on", "off"),
+                       default="off" if name == "record" else "on",
+                       help="cache regularised LD in tests/bench_runs/ld_cache "
+                            "(default: on, except off for record so a baseline "
+                            "times the real regularisation cost)")
         if name == "check":
             p.add_argument("--seeds", help="subset of the baseline's seeds")
             p.add_argument("--device", help="override the baseline's device")

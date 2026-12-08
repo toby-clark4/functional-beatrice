@@ -52,6 +52,7 @@ from scripts.trainer_annot import (
     save_object,
 )
 import scripts.generate_credible_sets as gen_cred
+from scripts.ld_regularisation import regularize_ld_cached
 
 
 # ---------------------------------------------------------------------------
@@ -598,16 +599,21 @@ def rss_rescale_z(Z, n, mode='null'):
     return Z * torch.sqrt(ref / (z2 + n - 2.0))
 
 
-def _load_region(z_path, ld_path, annot_path):
+def _load_region(z_path, ld_path, annot_path, ld_cache=''):
     names = list(pd_read_col0(z_path))
     Z = gpu_t(pd_read(z_path)[:, 1].astype(float))
     if torch.max(Z) == torch.inf:
         Z[torch.where(Z == torch.inf)[0]] = 200
-    LD = gpu(torch.from_numpy(read_ld(ld_path)))
+    ld_np = read_ld(ld_path)
     v = gpu_t(pd_read_annot(annot_path)[:, 1:].astype(float))
     if torch.max(v) == torch.inf:
         v[torch.where(v == torch.inf)[0]] = 200
-    return names, Z, regularize_ld(LD), v
+    if ld_cache:
+        # Bit-identical to the branch below; it skips the O(m^3)
+        # regularisation for any LD block already seen. See
+        # regularize_ld_cached.
+        return names, Z, regularize_ld_cached(ld_np, ld_cache), v
+    return names, Z, regularize_ld(gpu(torch.from_numpy(ld_np))), v
 
 
 # small pandas readers kept local to avoid re-importing in hot code
@@ -681,7 +687,8 @@ def run_joint(options):
     reg = []
     m_annots = None
     for rc in regions_cfg:
-        names, Z, LD, v = _load_region(rc['z'], rc['LD'], rc['annot'])
+        names, Z, LD, v = _load_region(rc['z'], rc['LD'], rc['annot'],
+                                       options.get('ld_cache', ''))
         # Put z on a common residual scale BEFORE anything derives from it:
         # `network` below, the training memo, gen_cred's sweep and posterior
         # completion must all see the same z. See rss_rescale_z.
