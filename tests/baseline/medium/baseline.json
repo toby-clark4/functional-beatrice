@@ -1,0 +1,80 @@
+{
+  "name": "medium",
+  "preset": "medium",
+  "seeds": [
+    1,
+    2,
+    3
+  ],
+  "device": "cuda",
+  "max_iter": 500,
+  "flags": [],
+  "git": {
+    "commit": "265cffa",
+    "dirty": true
+  },
+  "recorded": "2026-12-08 14:40",
+  "summary": {
+    "load": 34.070755820022896,
+    "setup": 35.77787177398568,
+    "train": 84.24346353003057,
+    "credsets": 245.14147160801804,
+    "post": 0.7449379149475135,
+    "total": 365.0795533490018,
+    "peak_rss_gb": 2.053756,
+    "peak_gpu_gb": 0.81334016
+  },
+  "timings": [
+    {
+      "seed": 1,
+      "stages": {
+        "load": 34.070755820022896,
+        "setup": 35.77787177398568,
+        "train": 84.24346353003057,
+        "credsets": 221.2197152619483,
+        "total": 342.07501089101424,
+        "post": 0.8339603250497021
+      },
+      "init_s": 1.8323898639646359,
+      "peak_rss_gb": 2.053756,
+      "peak_gpu_gb": 0.81334016,
+      "device": "cuda",
+      "device_name": "NVIDIA A100 80GB PCIe",
+      "torch": "2.15.0+cu132"
+    },
+    {
+      "seed": 2,
+      "stages": {
+        "load": 44.43345502496231,
+        "setup": 46.13261132896878,
+        "train": 86.10027159500169,
+        "credsets": 268.31450441404013,
+        "total": 401.2916815879871,
+        "post": 0.7442942499765195
+      },
+      "init_s": 1.8275421090074815,
+      "peak_rss_gb": 2.053716,
+      "peak_gpu_gb": 0.81334016,
+      "device": "cuda",
+      "device_name": "NVIDIA A100 80GB PCIe",
+      "torch": "2.15.0+cu132"
+    },
+    {
+      "seed": 3,
+      "stages": {
+        "load": 33.52893547405256,
+        "setup": 35.22262291802326,
+        "train": 83.97052090801299,
+        "credsets": 245.14147160801804,
+        "total": 365.0795533490018,
+        "post": 0.7449379149475135
+      },
+      "init_s": 1.938486473984085,
+      "peak_rss_gb": 2.054668,
+      "peak_gpu_gb": 0.81334016,
+      "device": "cuda",
+      "device_name": "NVIDIA A100 80GB PCIe",
+      "torch": "2.15.0+cu132"
+    }
+  ]
+}

@@ -1,4 +1,0 @@
-z	LD	annot	target	N
-/mnt/data2/tobyc/functional-beatrice/examples/data/region1.z	/mnt/data2/tobyc/functional-beatrice/examples/data/region1.ld	/mnt/data2/tobyc/functional-beatrice/examples/data/region1.annot	/mnt/data2/tobyc/functional-beatrice/tests/baseline/small_cuda.tmp/seed3/region1	50000
-/mnt/data2/tobyc/functional-beatrice/examples/data/region2.z	/mnt/data2/tobyc/functional-beatrice/examples/data/region2.ld	/mnt/data2/tobyc/functional-beatrice/examples/data/region2.annot	/mnt/data2/tobyc/functional-beatrice/tests/baseline/small_cuda.tmp/seed3/region2	50000
-/mnt/data2/tobyc/functional-beatrice/examples/data/region3.z	/mnt/data2/tobyc/functional-beatrice/examples/data/region3.ld	/mnt/data2/tobyc/functional-beatrice/examples/data/region3.annot	/mnt/data2/tobyc/functional-beatrice/tests/baseline/small_cuda.tmp/seed3/region3	50000
