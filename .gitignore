@@ -10,3 +10,5 @@ results/
 examples/data/
 examples/results_single/
 examples/results_joint/
+examples/data_*/
+examples/results_*/
