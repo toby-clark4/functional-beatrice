@@ -12,3 +12,6 @@ examples/results_single/
 examples/results_joint/
 examples/data_*/
 examples/results_*/
+
+# tests/bench.py scratch runs (baselines in tests/baseline/ ARE committed)
+tests/bench_runs/
