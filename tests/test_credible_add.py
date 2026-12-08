@@ -49,8 +49,7 @@ def load(preset, region):
         os.path.join(data, f"region{region}.ld"))
     LD = regularize_ld(gpu(torch.from_numpy(ld.astype(np.float32))))
     Z = gpu(torch.from_numpy(z.astype(np.float32)))
-    S = torch.linalg.solve(LD, Z.unsqueeze(1))
-    return Z, LD, S
+    return Z, LD
 
 
 def make_p0(p, rng):
@@ -58,13 +57,13 @@ def make_p0(p, rng):
     return gpu(torch.from_numpy(np.exp(rng.uniform(np.log(1e-4), np.log(4e-2), p)).astype(np.float32)))
 
 
-def ref_log_bf(Z, LD, S, p0, ind, mean_memo):
-    """The original abf formula, verbatim, in float64. Log space, unclamped."""
+def ref_log_bf(Z, LD, p0, ind, mean_memo):
+    """The abf formula, verbatim, in float64. Log space, unclamped."""
     w = N_SUB * SIGMA_SQ
-    ld = LD.double(); z = Z.double().unsqueeze(1); s = S.double(); p0 = p0.double()
+    ld = LD.double(); z = Z.double().unsqueeze(1); p0 = p0.double()
     VU = ld[ind][:, ind] * w
     zU = (z[ind].squeeze(-1) * w).unsqueeze(0)
-    VS = ld[ind, :] @ s
+    VS = z[ind]                                   # V LD^-1 z, exactly
     sig = torch.eye(len(ind), dtype=torch.float64, device=ld.device) + VU
     q = (zU @ torch.linalg.solve(sig, VS)) / 2
     prior = 1 - p0
@@ -87,12 +86,12 @@ def sets_to_test(Z, LD, rng):
 
 
 def check(preset, region, rng):
-    Z, LD, S = load(preset, region)
+    Z, LD = load(preset, region)
     p = len(Z)
     p0 = make_p0(p, rng)
     # A realistic offset: reformat_memo uses the max log BF, so take it over
     # the singletons, where most of the weight in these regions sits.
-    mean_memo = max(ref_log_bf(Z, LD, S, p0, [j], 0.0)
+    mean_memo = max(ref_log_bf(Z, LD, p0, [j], 0.0)
                     for j in np.argsort(-np.abs(Z.cpu().numpy()))[:5])
     sig = torch.tensor(SIGMA_SQ)
     worst_new_old, worst_new_ref, worst_old_ref = 0.0, 0.0, 0.0
@@ -102,8 +101,8 @@ def check(preset, region, rng):
         seed_key = tuple(sorted(set(A) | {int(rng.integers(p))}))
         base = {(): 0.123, seed_key: 4.56}
         m_old, m_new = dict(base), dict(base)
-        gc.add_loop(m_old, mean_memo, Z, LD, N_SUB, sig, p0, S, list(A), range(p))
-        gc.add(m_new, mean_memo, Z, LD, N_SUB, sig, p0, S, list(A), range(p))
+        gc.add_loop(m_old, mean_memo, Z, LD, N_SUB, sig, p0, list(A), range(p))
+        gc.add(m_new, mean_memo, Z, LD, N_SUB, sig, p0, list(A), range(p))
 
         if list(m_old) != list(m_new):
             print(f"  FAIL {preset} r{region} A={A}: keys or their order differ "
@@ -125,7 +124,7 @@ def check(preset, region, rng):
         # float64 reference on the weightiest keys (and the set itself).
         heavy = [keys[i] for i in np.argsort(-old)[:20]]
         for key in heavy:
-            r = min(ref_log_bf(Z, LD, S, p0, list(key), mean_memo), math.log(1e15))
+            r = min(ref_log_bf(Z, LD, p0, list(key), mean_memo), math.log(1e15))
             if math.exp(r) < REL_FLOOR * top:
                 continue
             worst_new_ref = max(worst_new_ref, abs(math.log(m_new[key]) - r))

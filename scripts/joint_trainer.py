@@ -123,22 +123,33 @@ class LinearPrior(nn.Module):
 #
 #   V U        = LD[ind][:, ind] * w            (K, K)
 #   z^T U      = z[ind]^T * w                   (1, K)
-#   z^T Sig^-1 s = z^T s - (z^T U) inv (V s)
+#   V s        = z[ind]                         (K, 1)
 #
 # Algebraically identical to the dense form; floating-point results differ in
 # the last bits because the contraction order changes.
+#
+# NO LINEAR SOLVE. These pieces were written in terms of s = LD^-1 z, and the
+# only two things ever taken from s were
+#   V s = LD[ind, :] LD^-1 z = z[ind]   - an identity, not an approximation;
+#   z^T s                               - a constant per region: no gradient,
+#                                         and a common factor of every ABF,
+#                                         so it cancels in every PIP.
+# So s is never needed, and neither is the O(m_r^3) solve per region that
+# built it nor the O(K m_r) product per call that consumed it. The quadratic
+# forms below are therefore exactly what they were, up to float32 rounding
+# in LD^-1 z - which was the less accurate of the two routes.
 # ---------------------------------------------------------------------------
-def _woodbury_pieces(S, z, ld, n_sub, sigma_sq, cc, ind):
-    """Return (VU, zU, VS, zS) with no m_r x m_r intermediate."""
+def _woodbury_pieces(z, ld, n_sub, sigma_sq, cc, ind):
+    """Return (VU, zU, zA) with no m_r x m_r intermediate. zA = z[ind] is
+    V LD^-1 z; see the note above."""
     w = n_sub * sigma_sq * cc[ind]            # (K,) the non-zero entries of U
     VU = ld[ind][:, ind] * w.unsqueeze(0)     # (K, K)  == V @ U
     zU = (z[ind].squeeze(-1) * w).unsqueeze(0)  # (1, K) == z^T @ U
-    VS = torch.mm(ld[ind, :], S)              # (K, 1)  == V @ S
-    zS = torch.mm(z.T, S)                     # (1, 1)  == z^T @ S
-    return VU, zU, VS, zS
+    zA = z[ind].reshape(-1, 1)                # (K, 1)  == V @ LD^-1 z
+    return VU, zU, zA
 
 
-def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
+def _abf(z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
     id_sort = np.argsort(cpu(cc).data.numpy())[::-1][:K_C]
     cc_t = cc[list(id_sort)]
     ind = sorted(id_sort[cpu(torch.where(cc_t > eps)[0]).data.numpy()])
@@ -147,12 +158,12 @@ def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
     if len(ind) > 0:
         if ind_m in memo:
             return memo[ind_m]
-        VU, zU, VS, _ = _woodbury_pieces(S, z, ld, n_sub, sigma_sq, cc, ind)
+        VU, zU, zA = _woodbury_pieces(z, ld, n_sub, sigma_sq, cc, ind)
         eyeK = gpu(torch.eye(len(ind)))
         inv = torch.inverse(eyeK + VU)
         # _abf's sigma_inv is U inv V (no identity term), so the quadratic form
-        # is (z^T U) inv (V S) with no z^T S.
-        sigma2 = torch.mm(torch.mm(zU, inv), VS) / 2
+        # is (z^T U) inv (V LD^-1 z) = (z^T U) inv z[ind].
+        sigma2 = torch.mm(torch.mm(zU, inv), zA) / 2
         sigma = eyeK + VU
         prior = 1 - p0
         prior[ind] = p0[ind]
@@ -208,7 +219,7 @@ def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
 # discovers a negligible share of new mass, M covers the posterior and the PIPs
 # are the posterior's, not the sampler's.
 # ---------------------------------------------------------------------------
-def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
+def _abf_at(z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     """ABF for an EXPLICIT configuration, on the post-`reformat_memo` scale.
 
     Identical formula to `_abf`; differs only in taking `ind` directly rather
@@ -223,20 +234,18 @@ def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     if len(key) == 0:
         return None
     idx = list(key)
-    # `_woodbury_pieces` computes zS = torch.mm(z.T, S) unconditionally, which
-    # needs a MATRIX. The training path hands it Zc = Z.unsqueeze(1) (:381),
-    # but a region dict stores the 1-D Z that `_load_region` returns, and
-    # torch.mm on a 1-D z raises "self must be a matrix" on the first call -
-    # failing every region fit. Normalise here so either shape is accepted.
+    # The training path hands `_woodbury_pieces` Zc = Z.unsqueeze(1), but a
+    # region dict stores the 1-D Z that `_load_region` returns. Normalise here
+    # so either shape is accepted.
     if z.dim() == 1:
         z = z.unsqueeze(-1)
     cc = gpu(torch.ones(len(z)))
-    VU, zU, VS, _ = _woodbury_pieces(S, z, ld, n_sub, sigma_sq, cc, idx)
+    VU, zU, zA = _woodbury_pieces(z, ld, n_sub, sigma_sq, cc, idx)
     eyeK = gpu(torch.eye(len(idx)))
     inv = torch.inverse(eyeK + VU)
     # Same contraction as _abf: sigma_inv is U inv V, so the quadratic form is
-    # (z^T U) inv (V S) with no z^T S term.
-    sigma2 = torch.mm(torch.mm(zU, inv), VS) / 2
+    # (z^T U) inv z[ind].
+    sigma2 = torch.mm(torch.mm(zU, inv), zA) / 2
     prior = 1 - p0
     prior[idx] = p0[idx]
     ex = (-torch.logdet(eyeK + VU) / 2 + sigma2
@@ -247,7 +256,7 @@ def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     return val
 
 
-def complete_posterior(memo, mean_memo, S, z, ld, n_sub, sigma_sq, p0, bp,
+def complete_posterior(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, bp,
                        n_seed=8, width=32, max_rounds=4, tol=1e-3, kmax=None):
     """Enlarge `memo` by add/delete/swap until new mass falls below `tol`.
 
@@ -313,7 +322,7 @@ def complete_posterior(memo, mean_memo, S, z, ld, n_sub, sigma_sq, p0, bp,
                             cand.append(tuple(sorted(g[:i] + g[i + 1:] + (j,))))
                 for c in cand:
                     if c and len(c) <= kmax and c not in memo:
-                        _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, c,
+                        _abf_at(z, ld, memo, n_sub, sigma_sq, p0, c,
                                 mean_memo)
                         added += 1
             after = float(sum(memo.values()))
@@ -384,7 +393,7 @@ def anchor_prior_mass(p0, mass, logit=None, eps=1e-7):
     return torch.clamp(scaled, eps, 1.0 - 1e-6)
 
 
-def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
+def _region_elbo(model, p_0, Z, LD, temp, n_samples, sigma_sq,
                  n_sub, K_C, gamma, lambda_reg, memo):
     """One region's differentiable loss (lik + kl + reg), populating `memo`.
     Mirrors finemapper_lassonet.train's inner body; NO optimiser step here - the
@@ -420,14 +429,19 @@ def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
             # its ~15,000 calls per scenario. The memo entry is already
             # detached, so this is numerically identical.
             with torch.no_grad():
-                _abf(S, Zc, LD, memo, n_sub, sigma_sq, cc, p_0, K_C_eff, gamma)
+                _abf(Zc, LD, memo, n_sub, sigma_sq, cc, p_0, K_C_eff, gamma)
         # Contracted Woodbury: no m_r x m_r matrix is formed. sigma_inv here
         # carries the identity term, so the quadratic form is
-        #   z^T (I - U inv V) s = z^T s - (z^T U) inv (V s).
-        VU, zU, VS, zS = _woodbury_pieces(S, Zc, LD, n_sub, sigma_sq, cc, ind)
+        #   z^T (I - U inv V) s = z^T s - (z^T U) inv z[ind],   s = LD^-1 z.
+        # z^T s is DROPPED: it is the same constant in every sample, every
+        # step and every configuration of this region, so it shifts the loss
+        # by a constant and leaves every gradient exactly as it was. Nothing
+        # else reads the loss value (isfinite below cannot be changed by a
+        # finite constant). Keeping it would cost an O(m_r^3) solve per region.
+        VU, zU, zA = _woodbury_pieces(Zc, LD, n_sub, sigma_sq, cc, ind)
         eyeKC = gpu(torch.eye(K_C_eff))
         inv = torch.inverse(eyeKC + VU)
-        quad = zS - torch.mm(torch.mm(zU, inv), VS)
+        quad = -torch.mm(torch.mm(zU, inv), zA)
         sigma = eyeKC + VU + 1e-6 * eyeKC
         sigma2 = -quad / 2
         log_likelihood = -torch.logdet(sigma) / 2 + sigma2
@@ -535,7 +549,7 @@ def rss_rescale_z(Z, n, mode='null'):
     where z^2 is an appreciable fraction of n -- exactly the regime that breaks
     the model's assumption.
 
-    Applied to Z before `network(...)`, before S = LD^-1 Z and before the
+    Applied to Z before `network(...)`, and before the
     region dict is built, so the trainer, generate_credible_sets' sweep and
     posterior completion all see ONE consistent z.
 
@@ -669,8 +683,8 @@ def run_joint(options):
     for rc in regions_cfg:
         names, Z, LD, v = _load_region(rc['z'], rc['LD'], rc['annot'])
         # Put z on a common residual scale BEFORE anything derives from it:
-        # `network` below, S = LD^-1 Z, the training memo, gen_cred's sweep and
-        # posterior completion must all see the same z. See rss_rescale_z.
+        # `network` below, the training memo, gen_cred's sweep and posterior
+        # completion must all see the same z. See rss_rescale_z.
         Z = rss_rescale_z(Z, rc['N'], options.get('rss_z_rescale', 'null'))
         if m_annots is None:
             m_annots = v.shape[1]
@@ -678,10 +692,9 @@ def run_joint(options):
             raise ValueError(f"annotation count differs across regions: "
                              f"{v.shape[1]} vs {m_annots}")
         model = gpu(network(len(Z), [1] + NN, 3, LD, Z))
-        # solve(A, b) rather than inverse(A) @ b: same result, ~3x fewer flops
-        # and better conditioned.
-        S = torch.linalg.solve(LD, Z.unsqueeze(1))
-        reg.append(dict(names=names, Z=Z, LD=LD, v=v, model=model, S=S,
+        # No S = LD^-1 Z: nothing needs it (see _woodbury_pieces), and it was
+        # an O(m_r^3) solve per region.
+        reg.append(dict(names=names, Z=Z, LD=LD, v=v, model=model,
                         memo={}, bp=len(Z), N=rc['N'], target=rc['target'],
                         z=rc['z'], LD_path=rc['LD']))
 
@@ -739,7 +752,7 @@ def run_joint(options):
                 anchor_prior_mass(p0_all[lo:hi], options.get('prior_mass', 0.0),
                                   logit=(logit_all[lo:hi]
                                          if logit_all is not None else None)),
-                r['S'], r['Z'], r['LD'],
+                r['Z'], r['LD'],
                 temp, n_samples, gpu_ts(sigma_sq), r['N'], K_C, gamma,
                 lambda_reg, r['memo'])
             total = total + region_loss / R          # EQUAL weight per region
@@ -770,7 +783,7 @@ def run_joint(options):
             completion = complete_posterior(
                 # Zc, not Z: `_woodbury_pieces` needs a matrix, and training
                 # passes Z.unsqueeze(1) for exactly this reason (:381).
-                r['memo'], mean_memo, r['S'], r['Z'].unsqueeze(1),
+                r['memo'], mean_memo, r['Z'].unsqueeze(1),
                 r['LD'], r['N'],
                 gpu_ts(sigma_sq), p_0, r['bp'],
                 n_seed=int(options.get('completion_seeds', 8)),
@@ -824,9 +837,8 @@ def run_joint(options):
             'sigma_sq': sigma_sq, 'n_sub': r['N'], 'target': r['target'],
             'names': r['names'], 'key_thres': options['key_thres'],
             # hand over what we already hold: saves a second text parse of the
-            # LD matrix, a second eigendecomposition and a second m_r x m_r
-            # solve, per region.
-            'Z_t': r['Z'], 'LD_t': r['LD'], 'S_t': r['S'],
+            # LD matrix and a second eigendecomposition, per region.
+            'Z_t': r['Z'], 'LD_t': r['LD'],
             # The SAME p_0 the training memo was scored and normalised
             # with. Without it generate_credible_sets falls back to a
             # uniform prior and the annotations never reach the PIPs.
